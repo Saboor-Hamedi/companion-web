@@ -1,0 +1,6 @@
+{
+  "name": "Companion",
+  "description": "AI reading and knowledge platform built with TypeScript, React, Tailwind CSS, Supabase, and PayPal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

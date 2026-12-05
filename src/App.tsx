@@ -1,0 +1,365 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { TopBar, type NavRoute } from './components/layout/TopBar.tsx';
+import { PayPalCheckoutModal } from './components/payments/PayPalCheckoutModal.tsx';
+import { PostCreatorModal } from './components/posts/PostCreatorModal.tsx';
+import { PostDetailView } from './components/posts/PostDetailView.tsx';
+import { ToastContainer } from './components/ui/ToastContainer.tsx';
+import { AiTutorView } from './components/views/AiTutorView.tsx';
+import { AuthView } from './components/views/AuthView.tsx';
+import { FeedView } from './components/views/FeedView.tsx';
+import { LessonsView } from './components/views/LessonsView.tsx';
+import { ProfileView } from './components/views/ProfileView.tsx';
+import { SettingsView } from './components/views/SettingsView.tsx';
+import { AuthProvider, useAuth } from './context/AuthContext.tsx';
+import { NotificationProvider, useNotifications } from './context/NotificationContext.tsx';
+import { ThemeProvider } from './context/ThemeContext.tsx';
+import { api } from './services/api.ts';
+import type { Post } from './types/index.ts';
+import { loadBookmarkedPostIds, toggleBookmarkPostId } from './utils/posts.ts';
+import { canManagePosts } from './utils/roles.ts';
+
+function CompanionShell() {
+  const { user } = useAuth();
+  const { notify } = useNotifications();
+
+  const [route, setRoute] = useState<NavRoute>('feed');
+  const [selectedPost, setSelectedPost] = useState<Post | null>(null);
+
+  const [posts, setPosts] = useState<Post[]>([]);
+  const [loadingPosts, setLoadingPosts] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [activeCategory, setActiveCategory] = useState('All');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [bookmarkedIds, setBookmarkedIds] = useState<string[]>(loadBookmarkedPostIds);
+
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [editingPost, setEditingPost] = useState<Post | null>(null);
+  const [paypalPost, setPaypalPost] = useState<Post | null>(null);
+
+  const fetchFeed = useCallback(
+    async (opts?: { cursor?: string | null; append?: boolean }) => {
+      if (opts?.append) {
+        setLoadingMore(true);
+      } else {
+        setLoadingPosts(true);
+      }
+      try {
+        const res = await api.listPosts({
+          category: activeCategory,
+          search: searchQuery,
+          cursor: opts?.cursor ?? null,
+          limit: 12,
+          includePrivate: canManagePosts(user),
+        });
+        setPosts((prev) => (opts?.append ? [...prev, ...res.posts] : res.posts));
+        setHasMore(res.hasMore);
+        setNextCursor(res.nextCursor);
+      } catch (err) {
+        notify(
+          'Unable to load feed',
+          err instanceof Error ? err.message : 'Please try again shortly.',
+          'error'
+        );
+      } finally {
+        setLoadingPosts(false);
+        setLoadingMore(false);
+      }
+    },
+    [activeCategory, notify, searchQuery, user]
+  );
+
+  useEffect(() => {
+    fetchFeed();
+  }, [fetchFeed]);
+
+  // Handle deep links like /post/:id or /payment/success?postId=...&token=...
+  useEffect(() => {
+    const { pathname, search } = window.location;
+    const params = new URLSearchParams(search);
+
+    if (pathname.startsWith('/post/')) {
+      const id = pathname.replace('/post/', '').trim();
+      if (id) {
+        api
+          .getPost(id)
+          .then((post) => {
+            setSelectedPost(post);
+            setRoute('feed');
+          })
+          .catch(() => {});
+      }
+    } else if (pathname === '/payment/success') {
+      const postId = params.get('postId');
+      if (postId) {
+        notify(
+          'Returned from PayPal',
+          'Open the article and click Verify PayPal Payment if not already unlocked.',
+          'info',
+          true
+        );
+        api
+          .getPost(postId)
+          .then((post) => {
+            setSelectedPost(post);
+            if (!post.hasPurchased) setPaypalPost(post);
+          })
+          .catch(() => {});
+      }
+    } else if (pathname === '/payment/cancel') {
+      notify('Checkout canceled', 'You can unlock the edition anytime via PayPal.', 'info', true);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    if (!user && route === 'settings') {
+      setRoute('feed');
+    }
+  }, [route, user]);
+
+  const navigate = (nextRoute: NavRoute) => {
+    if (nextRoute === 'settings' && !user) {
+      setSelectedPost(null);
+      setRoute('auth');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    setSelectedPost(null);
+    setRoute(nextRoute);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const openPost = async (post: Post) => {
+    setSelectedPost(post);
+    setRoute('feed');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    try {
+      const fresh = await api.getPost(post.id);
+      setSelectedPost(fresh);
+    } catch {
+      // Keep cached copy if offline
+    }
+  };
+
+  const openPostById = async (postId: string) => {
+    try {
+      const post = await api.getPost(postId);
+      setSelectedPost(post);
+      setRoute('feed');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      notify('Article unavailable', 'Could not open the requested post.', 'error');
+    }
+  };
+
+  const handleToggleLike = async (post: Post) => {
+    if (!user) {
+      notify('Sign in required', 'Sign in to like articles and save your reading activity.', 'info', true);
+      setRoute('auth');
+      setSelectedPost(null);
+      return;
+    }
+    try {
+      const res = await api.toggleLike(post.id);
+      setPosts((prev) =>
+        prev.map((p) => (p.id === post.id ? { ...p, isLiked: res.isLiked, likes: res.likes } : p))
+      );
+      setSelectedPost((prev) =>
+        prev && prev.id === post.id ? { ...prev, isLiked: res.isLiked, likes: res.likes } : prev
+      );
+    } catch (err) {
+      notify('Could not update like', err instanceof Error ? err.message : '', 'error');
+    }
+  };
+
+  const handleToggleBookmark = (post: Post) => {
+    const res = toggleBookmarkPostId(post.id);
+    setBookmarkedIds(res.ids);
+    notify(
+      res.isBookmarked ? 'Saved to library' : 'Removed from library',
+      post.title,
+      'info'
+    );
+  };
+
+  const handleShare = async (post: Post) => {
+    const shareUrl = `${window.location.origin}/post/${post.id}`;
+    try {
+      if (navigator.share) {
+        await navigator.share({ title: post.title, url: shareUrl });
+      } else {
+        await navigator.clipboard.writeText(shareUrl);
+        notify('Link copied', 'Article link copied to your clipboard.', 'success');
+      }
+    } catch {
+      // User dismissed share sheet
+    }
+  };
+
+  const handleDeletePost = async (post: Post) => {
+    await api.deletePost(post.id);
+    setPosts((prev) => prev.filter((p) => p.id !== post.id));
+    setSelectedPost(null);
+    notify('Post deleted', `"${post.title}" has been removed.`, 'info');
+  };
+
+  const handlePostSaved = (saved: Post) => {
+    setPosts((prev) => {
+      const exists = prev.some((p) => p.id === saved.id);
+      return exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [saved, ...prev];
+    });
+    if (selectedPost?.id === saved.id) {
+      setSelectedPost(saved);
+    }
+  };
+
+  const handleUnlocked = (postId: string) => {
+    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, hasPurchased: true } : p)));
+    setSelectedPost((prev) => (prev && prev.id === postId ? { ...prev, hasPurchased: true } : prev));
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col">
+      <TopBar
+        activeRoute={route}
+        onNavigate={navigate}
+        onOpenComposer={() => {
+          setEditingPost(null);
+          setComposerOpen(true);
+        }}
+      />
+
+      <main className="flex-1">
+        {route === 'feed' && selectedPost ? (
+          <PostDetailView
+            post={selectedPost}
+            isBookmarked={bookmarkedIds.includes(selectedPost.id)}
+            onBack={() => setSelectedPost(null)}
+            onToggleLike={handleToggleLike}
+            onToggleBookmark={handleToggleBookmark}
+            onShare={handleShare}
+            onEdit={(p) => {
+              setEditingPost(p);
+              setComposerOpen(true);
+            }}
+            onDelete={handleDeletePost}
+            onOpenPayPal={(p) => setPaypalPost(p)}
+            onTagSearch={(tag) => {
+              setSelectedPost(null);
+              setSearchQuery(tag);
+            }}
+          />
+        ) : route === 'feed' ? (
+          <FeedView
+            posts={posts}
+            loading={loadingPosts}
+            hasMore={hasMore}
+            loadingMore={loadingMore}
+            activeCategory={activeCategory}
+            searchQuery={searchQuery}
+            bookmarkedIds={bookmarkedIds}
+            onCategoryChange={(cat) => setActiveCategory(cat)}
+            onSearchSubmit={(q) => setSearchQuery(q)}
+            onLoadMore={() => fetchFeed({ cursor: nextCursor, append: true })}
+            onOpenPost={openPost}
+            onToggleLike={handleToggleLike}
+            onToggleBookmark={handleToggleBookmark}
+            onShare={handleShare}
+            onOpenComposer={() => {
+              setEditingPost(null);
+              setComposerOpen(true);
+            }}
+          />
+        ) : route === 'lessons' ? (
+          <LessonsView />
+        ) : route === 'ai' ? (
+          <AiTutorView onOpenPostById={openPostById} />
+        ) : route === 'profile' ? (
+          <ProfileView
+            posts={posts}
+            bookmarkedIds={bookmarkedIds}
+            onOpenPost={openPost}
+            onNavigateSettings={() => navigate('settings')}
+            onNavigateAuth={() => navigate('auth')}
+            onNavigateLessons={() => navigate('lessons')}
+          />
+        ) : route === 'settings' && user ? (
+          <SettingsView
+            onNavigateAuth={() => navigate('auth')}
+            onOpenPostById={openPostById}
+          />
+        ) : (
+          <AuthView onSuccess={() => navigate('feed')} />
+        )}
+      </main>
+
+      <footer
+        className="mt-16 border-t py-8"
+        style={{
+          borderColor: 'var(--border-hairline)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 text-xs sm:flex-row sm:px-6 lg:px-8">
+          <span className="font-serif text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+            Companion
+          </span>
+          <div className="flex flex-wrap items-center gap-5">
+            <button type="button" onClick={() => navigate('feed')} className="cursor-pointer hover:underline">
+              Feed
+            </button>
+            <button type="button" onClick={() => navigate('lessons')} className="cursor-pointer hover:underline">
+              Lessons
+            </button>
+            <button type="button" onClick={() => navigate('ai')} className="cursor-pointer hover:underline">
+              AI Tutor
+            </button>
+            {user && (
+              <button type="button" onClick={() => navigate('settings')} className="cursor-pointer hover:underline">
+                Settings &amp; Legal
+              </button>
+            )}
+          </div>
+          <span>© {new Date().getFullYear()} Companion Platform</span>
+        </div>
+      </footer>
+
+      <PostCreatorModal
+        open={composerOpen}
+        initialPost={editingPost}
+        onClose={() => {
+          setComposerOpen(false);
+          setEditingPost(null);
+        }}
+        onSaved={handlePostSaved}
+      />
+
+      <PayPalCheckoutModal
+        open={Boolean(paypalPost)}
+        post={paypalPost}
+        onClose={() => setPaypalPost(null)}
+        onUnlocked={handleUnlocked}
+        onRequireAuth={() => {
+          setPaypalPost(null);
+          setSelectedPost(null);
+          setRoute('auth');
+        }}
+      />
+
+      <ToastContainer />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <NotificationProvider>
+        <AuthProvider>
+          <CompanionShell />
+        </AuthProvider>
+      </NotificationProvider>
+    </ThemeProvider>
+  );
+}
