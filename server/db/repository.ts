@@ -12,6 +12,12 @@ import {
   normalizeYouTubeUrl,
   stripYouTubeFallback,
 } from '../../src/utils/youtube.ts';
+import {
+  buildProductPreview,
+  canViewFullContent,
+  normalizeProductType,
+  sanitizeMetadataForPreview,
+} from '../services/entitlements.ts';
 import type {
   AdminAnalytics,
   AIRecommendation,
@@ -19,6 +25,9 @@ import type {
   Post,
   PostInput,
   PostStatus,
+  ProductMetadata,
+  ProductType,
+  StoreSort,
   UserProfile,
   UserRole,
 } from '../../src/types/index.ts';
@@ -28,10 +37,64 @@ const POST_BASE_SELECT =
 const POST_EXTENDED_SELECT =
   'id, author_id, title, content, prompt_used, tone, cover_image, youtube_url, created_at, updated_at, likes_count, is_featured, price, status, category, thumbnail_style, profiles!posts_author_id_fkey(full_name, avatar_url)';
 
+// Product columns are optional at runtime: the app keeps working (treating
+// everything as an article) until the SQL migration is applied.
+const POST_PRODUCT_SELECT =
+  'id, author_id, title, content, prompt_used, tone, cover_image, youtube_url, product_type, preview, metadata, created_at, updated_at, likes_count, is_featured, price, status, category, thumbnail_style, profiles!posts_author_id_fkey(full_name, avatar_url)';
+const POST_PRODUCT_BASE_SELECT =
+  'id, author_id, title, content, prompt_used, tone, cover_image, product_type, preview, metadata, created_at, updated_at, likes_count, is_featured, price, status, category, thumbnail_style, profiles!posts_author_id_fkey(full_name, avatar_url)';
+
 function isMissingYoutubeColumnError(err: { code?: string; message?: string } | null): boolean {
   if (!err) return false;
   const msg = String(err.message || '').toLowerCase();
   return err.code === '42703' || msg.includes('youtube_url');
+}
+
+let productColumnsCache: boolean | null = null;
+let bookmarksTableCache: boolean | null = null;
+
+async function supportsBookmarksTable(): Promise<boolean> {
+  if (!isSupabaseConfigured()) return true;
+  if (bookmarksTableCache !== null) return bookmarksTableCache;
+  try {
+    const supabase = getSupabaseClient();
+    const { error } = await supabase.from('bookmarks').select('post_id').limit(1);
+    bookmarksTableCache = !error;
+    return bookmarksTableCache;
+  } catch {
+    return false;
+  }
+}
+
+/** Probes once whether the product-model migration has been applied. */
+async function supportsProductColumns(): Promise<boolean> {
+  if (productColumnsCache !== null) return productColumnsCache;
+  try {
+    const supabase = getSupabaseClient();
+    const { error } = await supabase.from('posts').select('product_type, preview, metadata').limit(1);
+    if (!error) {
+      productColumnsCache = true;
+      return true;
+    }
+    const msg = String(error.message || '').toLowerCase();
+    if (
+      error.code === '42703' ||
+      msg.includes('product_type') ||
+      msg.includes('preview') ||
+      msg.includes('metadata')
+    ) {
+      productColumnsCache = false;
+      return false;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function toProductMetadata(value: unknown): ProductMetadata | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as ProductMetadata;
 }
 
 function normalizeRole(role?: string | null): UserRole {
@@ -49,7 +112,8 @@ function extractTagsFromContent(content: string): string[] {
 function mapSupabasePost(
   row: Record<string, unknown>,
   likedSet: Set<string>,
-  purchasedSet: Set<string>
+  purchasedSet: Set<string>,
+  access?: { userId?: string; role?: UserRole }
 ): Post {
   const profilesField = row.profiles as
     | { full_name?: string; avatar_url?: string }
@@ -59,12 +123,27 @@ function mapSupabasePost(
   const authorObj = Array.isArray(profilesField) ? profilesField[0] : profilesField;
   const stripped = stripYouTubeFallback(String(row.content || ''));
   const id = String(row.id);
+  const price = parseFloat(String(row.price || '0')) || 0;
+  const hasPurchased = purchasedSet.has(id);
+  const explicitPreview = row.preview ? String(row.preview) : undefined;
+
+  // Entitlement decision is made here, once, for every response. Locked paid
+  // products only ever leave the server as a teaser + metadata.
+  const fullContent = canViewFullContent({
+    price,
+    hasPurchased,
+    isAuthor: Boolean(access?.userId) && String(row.author_id) === access?.userId,
+    role: access?.role,
+  });
+  const content = fullContent
+    ? stripped.content
+    : buildProductPreview(stripped.content, explicitPreview);
 
   return {
     id,
     authorId: String(row.author_id),
     title: String(row.title || ''),
-    content: stripped.content,
+    content,
     prompt: String(row.prompt_used || ''),
     tone: String(row.tone || ''),
     author: authorObj?.full_name || 'Companion',
@@ -79,13 +158,19 @@ function mapSupabasePost(
     tags: extractTagsFromContent(stripped.content),
     isFeatured: Boolean(row.is_featured),
     status: row.status === 'private' ? 'private' : 'public',
-    price: parseFloat(String(row.price || '0')) || 0,
-    hasPurchased: purchasedSet.has(id),
+    price,
+    hasPurchased,
     isLiked: likedSet.has(id),
+    productType: normalizeProductType(row.product_type),
+    preview: explicitPreview,
+    metadata: fullContent
+      ? toProductMetadata(row.metadata)
+      : sanitizeMetadataForPreview(toProductMetadata(row.metadata)),
+    isPreview: !fullContent,
   };
 }
 
-function mapLocalPost(row: StoredPost, userId?: string): Post {
+function mapLocalPost(row: StoredPost, userId?: string, role?: UserRole): Post {
   const author = localStore.profiles.find((p) => p.id === row.author_id);
   const stripped = stripYouTubeFallback(row.content);
   const isLiked = userId ? localStore.likes.has(`${userId}:${row.id}`) : false;
@@ -97,12 +182,19 @@ function mapLocalPost(row: StoredPost, userId?: string): Post {
           pu.payment_status === 'completed'
       )
     : false;
+  const explicitPreview = row.preview || undefined;
+  const fullContent = canViewFullContent({
+    price: row.price,
+    hasPurchased,
+    isAuthor: Boolean(userId) && row.author_id === userId,
+    role,
+  });
 
   return {
     id: row.id,
     authorId: row.author_id,
     title: row.title,
-    content: stripped.content,
+    content: fullContent ? stripped.content : buildProductPreview(stripped.content, explicitPreview),
     prompt: row.prompt_used || '',
     tone: row.tone || '',
     author: author?.full_name || 'Companion',
@@ -120,10 +212,25 @@ function mapLocalPost(row: StoredPost, userId?: string): Post {
     price: row.price,
     hasPurchased,
     isLiked,
+    productType: normalizeProductType(row.product_type),
+    preview: explicitPreview,
+    metadata: fullContent
+      ? toProductMetadata(row.metadata)
+      : sanitizeMetadataForPreview(toProductMetadata(row.metadata)),
+    isPreview: !fullContent,
   };
 }
 
 export const repository = {
+  /**
+   * Whether the product-model migration (product_type/preview/metadata) has
+   * been applied. The app degrades to article-only when it has not.
+   */
+  async productModelReady(): Promise<boolean> {
+    if (!isSupabaseConfigured()) return true;
+    return supportsProductColumns();
+  },
+
   // ---------------- PROFILES & AUTH ----------------
   async findProfileByEmail(email: string): Promise<StoredProfile | null> {
     const normalized = email.toLowerCase().trim();
@@ -397,9 +504,13 @@ export const repository = {
     limit?: number;
     cursor?: string;
     includePrivate?: boolean;
+    /** Restrict to one catalogue kind; omit/`all` returns every product. */
+    productType?: ProductType | 'all';
+    sort?: StoreSort;
   }): Promise<{ posts: Post[]; hasMore: boolean; nextCursor: string | null }> {
     const limit = Math.min(Math.max(params.limit || 15, 1), 50);
     const search = (params.search || '').trim();
+    const sort: StoreSort = params.sort || 'newest';
 
     if (search && params.userId) {
       this.recordSearchHistory(params.userId, search).catch(() => {});
@@ -410,23 +521,35 @@ export const repository = {
       const canSeePrivate =
         params.includePrivate &&
         (params.userRole === 'admin' || params.userRole === 'manager');
+      const hasProductCols = await supportsProductColumns();
+      const typeFilter =
+        params.productType && params.productType !== 'all' ? params.productType : null;
 
       const buildQuery = (cols: string) => {
-        let q = supabase
-          .from('posts')
-          .select(cols)
-          .order('created_at', { ascending: false });
+        let q = supabase.from('posts').select(cols);
+
+        if (sort === 'price-low') {
+          q = q.order('price', { ascending: true }).order('created_at', { ascending: false });
+        } else if (sort === 'price-high') {
+          q = q.order('price', { ascending: false }).order('created_at', { ascending: false });
+        } else {
+          q = q.order('created_at', { ascending: false });
+        }
 
         if (!canSeePrivate) {
           q = q.eq('status', 'public');
         }
-        if (params.cursor) {
+        // Cursor paging is only stable for the newest-first ordering.
+        if (params.cursor && sort === 'newest') {
           q = q.lt('created_at', params.cursor);
         }
         q = q.limit(limit + 1);
 
         if (params.category && params.category !== 'All') {
           q = q.eq('category', params.category);
+        }
+        if (typeFilter && hasProductCols) {
+          q = q.eq('product_type', typeFilter);
         }
         if (search) {
           const safe = search.replace(/[,()]/g, ' ');
@@ -440,9 +563,13 @@ export const repository = {
         return q;
       };
 
-      let { data: rows, error } = await buildQuery(POST_EXTENDED_SELECT);
+      let { data: rows, error } = await buildQuery(
+        hasProductCols ? POST_PRODUCT_SELECT : POST_EXTENDED_SELECT
+      );
       if (error && isMissingYoutubeColumnError(error)) {
-        const retry = await buildQuery(POST_BASE_SELECT);
+        const retry = await buildQuery(
+          hasProductCols ? POST_PRODUCT_BASE_SELECT : POST_BASE_SELECT
+        );
         rows = retry.data;
         error = retry.error;
       }
@@ -474,8 +601,16 @@ export const repository = {
         purchasedSet = new Set((purchasesRes.data || []).map((p) => String(p.post_id)));
       }
 
-      const posts = pageRows.map((r) => mapSupabasePost(r, likedSet, purchasedSet));
-      const nextCursor = hasMore && posts.length > 0 ? posts[posts.length - 1].createdAt : null;
+      const posts = pageRows.map((r) =>
+        mapSupabasePost(r, likedSet, purchasedSet, {
+          userId: params.userId,
+          role: params.userRole,
+        })
+      );
+      const nextCursor =
+        hasMore && posts.length > 0 && sort === 'newest'
+          ? posts[posts.length - 1].createdAt
+          : null;
       return { posts, hasMore, nextCursor };
     }
 
@@ -483,13 +618,24 @@ export const repository = {
     const canSeePrivate =
       params.includePrivate &&
       (params.userRole === 'admin' || params.userRole === 'manager');
+    const typeFilter =
+      params.productType && params.productType !== 'all' ? params.productType : null;
 
     let filtered = [...localStore.posts].sort(
       (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
     );
 
+    if (sort === 'price-low') {
+      filtered.sort((a, b) => a.price - b.price);
+    } else if (sort === 'price-high') {
+      filtered.sort((a, b) => b.price - a.price);
+    }
+
     if (!canSeePrivate) {
       filtered = filtered.filter((p) => p.status === 'public');
+    }
+    if (typeFilter) {
+      filtered = filtered.filter((p) => normalizeProductType(p.product_type) === typeFilter);
     }
     if (params.category && params.category !== 'All') {
       filtered = filtered.filter((p) => p.category === params.category);
@@ -503,31 +649,35 @@ export const repository = {
           (p.category || '').toLowerCase().includes(qLower)
       );
     }
-    if (params.cursor) {
+    if (params.cursor && sort === 'newest') {
       const cursorMs = new Date(params.cursor).getTime();
       filtered = filtered.filter((p) => new Date(p.created_at).getTime() < cursorMs);
     }
 
     const hasMore = filtered.length > limit;
     const pageRows = hasMore ? filtered.slice(0, limit) : filtered;
-    const posts = pageRows.map((row) => mapLocalPost(row, params.userId));
-    const nextCursor = hasMore && posts.length > 0 ? posts[posts.length - 1].createdAt : null;
+    const posts = pageRows.map((row) => mapLocalPost(row, params.userId, params.userRole));
+    const nextCursor =
+      hasMore && posts.length > 0 && sort === 'newest'
+        ? posts[posts.length - 1].createdAt
+        : null;
     return { posts, hasMore, nextCursor };
   },
 
-  async getPostById(id: string, userId?: string): Promise<Post | null> {
+  async getPostById(id: string, userId?: string, role?: UserRole): Promise<Post | null> {
     if (isSupabaseConfigured()) {
       const supabase = getSupabaseClient();
+      const hasProductCols = await supportsProductColumns();
       let { data: row, error } = await supabase
         .from('posts')
-        .select(POST_EXTENDED_SELECT)
+        .select(hasProductCols ? POST_PRODUCT_SELECT : POST_EXTENDED_SELECT)
         .eq('id', id)
         .maybeSingle();
 
       if (error && isMissingYoutubeColumnError(error)) {
         const retry = await supabase
           .from('posts')
-          .select(POST_BASE_SELECT)
+          .select(hasProductCols ? POST_PRODUCT_BASE_SELECT : POST_BASE_SELECT)
           .eq('id', id)
           .maybeSingle();
         row = retry.data as typeof row;
@@ -558,12 +708,15 @@ export const repository = {
         if (purchaseRes.data) purchasedSet.add(id);
       }
 
-      return mapSupabasePost(row as unknown as Record<string, unknown>, likedSet, purchasedSet);
+      return mapSupabasePost(row as unknown as Record<string, unknown>, likedSet, purchasedSet, {
+        userId,
+        role,
+      });
     }
 
     const row = localStore.posts.find((p) => p.id === id);
     if (!row) return null;
-    return mapLocalPost(row, userId);
+    return mapLocalPost(row, userId, role);
   },
 
   async createPost(authorId: string, input: PostInput): Promise<Post> {
@@ -571,6 +724,9 @@ export const repository = {
     const normalizedYt = normalizeYouTubeUrl(input.youtubeUrl);
     const priceValue = Math.max(0, Number(input.price || 0) || 0);
     const statusValue: PostStatus = input.status === 'private' ? 'private' : 'public';
+    const productType = normalizeProductType(input.productType);
+    const previewValue = input.preview?.trim() ? input.preview.trim() : null;
+    const metadataValue = toProductMetadata(input.metadata) || null;
 
     if (isSupabaseConfigured()) {
       const supabase = getSupabaseClient();
@@ -587,10 +743,20 @@ export const repository = {
         status: statusValue,
         price: priceValue,
       };
+      const productPayload = {
+        ...basePayload,
+        product_type: productType,
+        preview: previewValue,
+        metadata: metadataValue || {},
+      };
+      const hasProductCols = await supportsProductColumns();
 
       let { data, error } = await supabase
         .from('posts')
-        .insert({ ...basePayload, youtube_url: normalizedYt })
+        .insert({
+          ...(hasProductCols ? productPayload : basePayload),
+          youtube_url: normalizedYt,
+        })
         .select('id')
         .single();
 
@@ -598,7 +764,7 @@ export const repository = {
         const retry = await supabase
           .from('posts')
           .insert({
-            ...basePayload,
+            ...(hasProductCols ? productPayload : basePayload),
             content: attachYouTubeFallback(basePayload.content, normalizedYt),
           })
           .select('id')
@@ -628,12 +794,15 @@ export const repository = {
       is_featured: Boolean(input.isFeatured),
       status: statusValue,
       price: priceValue,
+      product_type: productType,
+      preview: previewValue,
+      metadata: metadataValue || {},
       likes_count: 0,
       created_at: nowIso,
       updated_at: nowIso,
     };
     localStore.posts.unshift(newPost);
-    return mapLocalPost(newPost, authorId);
+    return mapLocalPost(newPost, authorId, 'admin');
   },
 
   async updatePost(id: string, input: Partial<PostInput>): Promise<Post | null> {
@@ -663,12 +832,28 @@ export const repository = {
       if (input.isFeatured !== undefined) {
         updatePayload.is_featured = Boolean(input.isFeatured);
       }
+      if (input.productType !== undefined) {
+        updatePayload.product_type = normalizeProductType(input.productType);
+      }
+      if (input.preview !== undefined) {
+        updatePayload.preview = input.preview?.trim() ? input.preview.trim() : null;
+      }
+      if (input.metadata !== undefined) {
+        updatePayload.metadata = toProductMetadata(input.metadata) || {};
+      }
+
+      // Drop product columns if the migration hasn't been applied yet.
+      if (!(await supportsProductColumns())) {
+        delete updatePayload.product_type;
+        delete updatePayload.preview;
+        delete updatePayload.metadata;
+      }
 
       let { error } = await supabase.from('posts').update(updatePayload).eq('id', id);
       if (error && isMissingYoutubeColumnError(error)) {
         const { youtube_url, ...fallback } = updatePayload;
         if (input.youtubeUrl !== undefined) {
-          const existing = await this.getPostById(id);
+          const existing = await this.getPostById(id, undefined, 'admin');
           fallback.content = attachYouTubeFallback(
             String(fallback.content ?? existing?.content ?? ''),
             youtube_url ? String(youtube_url) : null
@@ -678,7 +863,7 @@ export const repository = {
         error = retry.error;
       }
       if (error) throw error;
-      return this.getPostById(id);
+      return this.getPostById(id, undefined, 'admin');
     }
 
     const found = localStore.posts.find((p) => p.id === id);
@@ -701,9 +886,18 @@ export const repository = {
     }
     if (input.price !== undefined) found.price = Math.max(0, Number(input.price) || 0);
     if (input.isFeatured !== undefined) found.is_featured = Boolean(input.isFeatured);
+    if (input.productType !== undefined) {
+      found.product_type = normalizeProductType(input.productType);
+    }
+    if (input.preview !== undefined) {
+      found.preview = input.preview?.trim() ? input.preview.trim() : null;
+    }
+    if (input.metadata !== undefined) {
+      found.metadata = toProductMetadata(input.metadata) || {};
+    }
     found.updated_at = new Date().toISOString();
 
-    return mapLocalPost(found);
+    return mapLocalPost(found, undefined, 'admin');
   },
 
   async deletePost(id: string): Promise<void> {
@@ -1195,6 +1389,350 @@ export const repository = {
       mostPurchasedPosts,
       topLikedPosts,
       recentUsers,
+    };
+  },
+
+  /**
+   * Immediately revokes a buyer's access when PayPal sends a refund or chargeback
+   * reversal webhook (`PAYMENT.CAPTURE.REFUNDED` / `PAYMENT.CAPTURE.REVERSED`).
+   * Because every entitlement check requires `payment_status = 'completed'`,
+   * flipping to `'refunded'` locks the post body, interactive game frames, and
+   * protected downloads immediately.
+   */
+  async revokePurchaseByPayPalIds(params: {
+    orderId?: string | null;
+    captureId?: string | null;
+    reason?: string;
+    rawPayload?: unknown;
+  }): Promise<{ revoked: boolean; userId?: string; postId?: string }> {
+    const orderId = params.orderId?.trim() || null;
+    const captureId = params.captureId?.trim() || null;
+    if (!orderId && !captureId) return { revoked: false };
+
+    const note = params.reason || 'Revoked via PayPal refund/reversal webhook';
+
+    if (isSupabaseConfigured()) {
+      const supabase = getSupabaseClient();
+      type RevokeRow = {
+        id: string;
+        user_id: string;
+        post_id: string;
+        amount_paid: number;
+        currency: string;
+      };
+      let row: RevokeRow | null = null;
+
+      if (captureId) {
+        const res = await supabase
+          .from('purchases')
+          .select('id, user_id, post_id, amount_paid, currency')
+          .eq('paypal_capture_id', captureId)
+          .maybeSingle();
+        if (res.data) row = res.data as unknown as RevokeRow;
+      }
+      if (!row && orderId) {
+        const res = await supabase
+          .from('purchases')
+          .select('id, user_id, post_id, amount_paid, currency')
+          .eq('paypal_order_id', orderId)
+          .maybeSingle();
+        if (res.data) row = res.data as unknown as RevokeRow;
+      }
+      if (!row) return { revoked: false };
+
+      await supabase
+        .from('purchases')
+        .update({ payment_status: 'refunded', note })
+        .eq('id', row.id);
+
+      await supabase.from('payment_transactions').insert({
+        purchase_id: row.id,
+        user_id: row.user_id,
+        post_id: row.post_id,
+        provider: 'paypal',
+        paypal_order_id: orderId,
+        paypal_capture_id: captureId,
+        amount: Number(row.amount_paid || 0),
+        currency: row.currency || 'USD',
+        status: 'refunded',
+        raw_payload: params.rawPayload ?? null,
+      });
+
+      return { revoked: true, userId: String(row.user_id), postId: String(row.post_id) };
+    }
+
+    const row = localStore.purchases.find(
+      (p) =>
+        (captureId && p.paypal_capture_id === captureId) ||
+        (orderId && p.paypal_order_id === orderId)
+    );
+    if (!row) return { revoked: false };
+    row.payment_status = 'refunded';
+    row.note = note;
+    row.updated_at = new Date().toISOString();
+    localStore.paymentTransactions.unshift({
+      id: localStore.nextId(),
+      purchase_id: row.id,
+      user_id: row.user_id,
+      post_id: row.post_id,
+      provider: 'paypal',
+      paypal_order_id: orderId,
+      paypal_capture_id: captureId,
+      payer_email: row.payer_email,
+      payer_name: row.payer_name,
+      amount: row.amount_paid,
+      currency: row.currency,
+      status: 'refunded',
+      raw_payload: params.rawPayload ?? null,
+      created_at: new Date().toISOString(),
+    });
+    return { revoked: true, userId: row.user_id, postId: row.post_id };
+  },
+
+  /**
+   * Looks up a purchase by PayPal order ID alone (used when the buyer scans a
+   * QR code on their phone and PayPal redirects the phone browser to /payment/success).
+   */
+  async findPurchaseByPayPalOrderId(orderId: string): Promise<{
+    userId: string;
+    postId: string;
+    expectedAmount: number;
+    status: string;
+    couponCode?: string;
+  } | null> {
+    const extractCoupon = (note?: string | null): string | undefined => {
+      if (!note) return undefined;
+      const m = note.match(/Coupon\s+([A-Z0-9_-]{3,32})/i);
+      return m ? m[1].toUpperCase() : undefined;
+    };
+
+    if (isSupabaseConfigured()) {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase
+        .from('purchases')
+        .select('user_id, post_id, amount_paid, payment_status, note')
+        .eq('paypal_order_id', orderId)
+        .maybeSingle();
+      if (error || !data) return null;
+      const amount = Number(data.amount_paid);
+      if (!Number.isFinite(amount) || amount < 0) return null;
+      return {
+        userId: String(data.user_id),
+        postId: String(data.post_id),
+        expectedAmount: amount,
+        status: String(data.payment_status || 'pending'),
+        couponCode: extractCoupon(data.note as string | null),
+      };
+    }
+
+    const row = localStore.purchases.find((p) => p.paypal_order_id === orderId);
+    if (!row) return null;
+    return {
+      userId: row.user_id,
+      postId: row.post_id,
+      expectedAmount: row.amount_paid,
+      status: row.payment_status,
+      couponCode: extractCoupon(row.note),
+    };
+  },
+
+  /**
+   * Recovers a pending purchase row by PayPal order ID so checkout amounts and
+   * applied promo codes survive server restarts and multi-instance deployments.
+   */
+  async findPendingPurchaseByOrderId(
+    orderId: string,
+    userId: string,
+    postId: string
+  ): Promise<{ expectedAmount: number; couponCode?: string } | null> {
+    const extractCoupon = (note?: string | null): string | undefined => {
+      if (!note) return undefined;
+      const m = note.match(/Coupon\s+([A-Z0-9_-]{3,32})/i);
+      return m ? m[1].toUpperCase() : undefined;
+    };
+
+    if (isSupabaseConfigured()) {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase
+        .from('purchases')
+        .select('amount_paid, note')
+        .eq('paypal_order_id', orderId)
+        .eq('user_id', userId)
+        .eq('post_id', postId)
+        .maybeSingle();
+      if (error || !data) return null;
+      const amount = Number(data.amount_paid);
+      if (!Number.isFinite(amount) || amount < 0) return null;
+      return {
+        expectedAmount: amount,
+        couponCode: extractCoupon(data.note as string | null),
+      };
+    }
+
+    const row = localStore.purchases.find(
+      (p) => p.paypal_order_id === orderId && p.user_id === userId && p.post_id === postId
+    );
+    if (!row) return null;
+    return {
+      expectedAmount: row.amount_paid,
+      couponCode: extractCoupon(row.note),
+    };
+  },
+
+  async listBookmarkedPostIds(userId: string): Promise<string[]> {
+    if (isSupabaseConfigured()) {
+      if (!(await supportsBookmarksTable())) return [];
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase
+        .from('bookmarks')
+        .select('post_id')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(200);
+      if (error) return [];
+      return (data ?? []).map((r) => String(r.post_id));
+    }
+    const prefix = `${userId}:`;
+    const ids: string[] = [];
+    for (const key of localStore.bookmarks) {
+      if (key.startsWith(prefix)) ids.push(key.slice(prefix.length));
+    }
+    return ids;
+  },
+
+  async toggleBookmark(
+    userId: string,
+    postId: string
+  ): Promise<{ isBookmarked: boolean; ids: string[]; persisted: boolean }> {
+    if (isSupabaseConfigured()) {
+      if (!(await supportsBookmarksTable())) {
+        return { isBookmarked: false, ids: [], persisted: false };
+      }
+      const supabase = getSupabaseClient();
+      const { data: existing } = await supabase
+        .from('bookmarks')
+        .select('post_id')
+        .eq('user_id', userId)
+        .eq('post_id', postId)
+        .maybeSingle();
+
+      if (existing) {
+        await supabase.from('bookmarks').delete().eq('user_id', userId).eq('post_id', postId);
+        const ids = await this.listBookmarkedPostIds(userId);
+        return { isBookmarked: false, ids, persisted: true };
+      }
+      await supabase.from('bookmarks').insert({ user_id: userId, post_id: postId });
+      const ids = await this.listBookmarkedPostIds(userId);
+      return { isBookmarked: true, ids, persisted: true };
+    }
+
+    const key = `${userId}:${postId}`;
+    const existed = localStore.bookmarks.has(key);
+    if (existed) {
+      localStore.bookmarks.delete(key);
+    } else {
+      localStore.bookmarks.add(key);
+    }
+    const ids = await this.listBookmarkedPostIds(userId);
+    return { isBookmarked: !existed, ids, persisted: true };
+  },
+
+  /**
+   * Single-call Profile Library loader: returns authored, owned (purchased),
+   * liked, and saved posts + bookmarked IDs without forcing the client to scan
+   * paginated global feed endpoints.
+   */
+  async getUserLibrary(
+    userId: string,
+    role: UserRole
+  ): Promise<{
+    authored: Post[];
+    owned: Post[];
+    liked: Post[];
+    saved: Post[];
+    savedIds: string[];
+  }> {
+    const canAuthor = role === 'admin' || role === 'manager';
+
+    if (isSupabaseConfigured()) {
+      const supabase = getSupabaseClient();
+      const [purchasesRes, likesRes, savedIds, authoredRes] = await Promise.all([
+        supabase
+          .from('purchases')
+          .select('post_id')
+          .eq('user_id', userId)
+          .eq('payment_status', 'completed')
+          .limit(200),
+        supabase.from('likes').select('post_id').eq('user_id', userId).limit(200),
+        this.listBookmarkedPostIds(userId),
+        canAuthor
+          ? supabase
+              .from('posts')
+              .select('id')
+              .eq('author_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(200)
+          : Promise.resolve({ data: [] as Array<{ id: string }>, error: null }),
+      ]);
+
+      const ownedIds = (purchasesRes.data ?? []).map((r) => String(r.post_id));
+      const likedIds = (likesRes.data ?? []).map((r) => String(r.post_id));
+      const authoredIds = (authoredRes.data ?? []).map((r) => String(r.id));
+
+      const uniqueIds = Array.from(new Set([...authoredIds, ...ownedIds, ...likedIds, ...savedIds]));
+      if (uniqueIds.length === 0) {
+        return { authored: [], owned: [], liked: [], saved: [], savedIds };
+      }
+
+      const hasProductCols = await supportsProductColumns();
+      let { data: rows, error } = await supabase
+        .from('posts')
+        .select(hasProductCols ? POST_PRODUCT_SELECT : POST_EXTENDED_SELECT)
+        .in('id', uniqueIds)
+        .order('created_at', { ascending: false });
+
+      if (error && isMissingYoutubeColumnError(error)) {
+        const retry = await supabase
+          .from('posts')
+          .select(hasProductCols ? POST_PRODUCT_BASE_SELECT : POST_BASE_SELECT)
+          .in('id', uniqueIds)
+          .order('created_at', { ascending: false });
+        rows = retry.data as typeof rows;
+        error = retry.error;
+      }
+      if (error) throw error;
+
+      const likedSet = new Set(likedIds);
+      const ownedSet = new Set(ownedIds);
+      const savedSet = new Set(savedIds);
+      const mapped = (rows ?? []).map((row) =>
+        mapSupabasePost(row as unknown as Record<string, unknown>, likedSet, ownedSet, {
+          userId,
+          role,
+        })
+      );
+
+      return {
+        authored: canAuthor ? mapped.filter((p) => p.authorId === userId) : [],
+        owned: mapped.filter((p) => ownedSet.has(p.id) && p.price > 0),
+        liked: mapped.filter((p) => likedSet.has(p.id)),
+        saved: mapped.filter((p) => savedSet.has(p.id)),
+        savedIds,
+      };
+    }
+
+    const savedIds = await this.listBookmarkedPostIds(userId);
+    const savedSet = new Set(savedIds);
+    const mapped = [...localStore.posts]
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((row) => mapLocalPost(row, userId, role));
+
+    return {
+      authored: canAuthor ? mapped.filter((p) => p.authorId === userId) : [],
+      owned: mapped.filter((p) => p.hasPurchased && p.price > 0),
+      liked: mapped.filter((p) => p.isLiked),
+      saved: mapped.filter((p) => savedSet.has(p.id)),
+      savedIds,
     };
   },
 };

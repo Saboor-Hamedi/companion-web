@@ -2,6 +2,85 @@ export type UserRole = 'admin' | 'manager' | 'reader';
 
 export type PostStatus = 'public' | 'private';
 
+/**
+ * Everything in the catalogue is a product. Articles are long-form reading,
+ * lessons are structured learning packs, and games are interactive builds.
+ * They share one purchase/entitlement pipeline (`purchases.post_id`).
+ */
+export type ProductType = 'article' | 'lesson' | 'game';
+
+export type StoreSort = 'newest' | 'price-low' | 'price-high';
+
+export type ProductAssetKind =
+  | 'interactive_html'
+  | 'download_zip'
+  | 'audio'
+  | 'image'
+  | 'external_bundle';
+
+export interface ProductAssetSummary {
+  id: string;
+  postId: string;
+  assetKind: ProductAssetKind;
+  label: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256?: string;
+  isPrimary: boolean;
+  locked: boolean;
+  createdAt: string;
+}
+
+export interface ProductAssetAccess {
+  assetId: string;
+  assetKind: ProductAssetKind;
+  label: string;
+  mimeType: string;
+  sha256?: string;
+  accessType: 'signed_url' | 'inline_html';
+  url?: string;
+  expiresIn?: number;
+  html?: string;
+  /** Short-lived single-use signed HTTP endpoint for rendering interactive HTML in sandboxed iframes. */
+  renderUrl?: string;
+}
+
+export interface PromoCoupon {
+  id: string;
+  code: string;
+  discountPercent: number;
+  maxUses: number | null;
+  usesCount: number;
+  expiresAt: string | null;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface CouponValidationResult {
+  valid: boolean;
+  code: string;
+  discountPercent: number;
+  originalPrice: number;
+  finalPrice: number;
+  reason?: string;
+}
+
+export interface ProductMetadata {
+  /** Lesson packs: id of the interactive curriculum lesson to launch. */
+  lessonId?: string;
+  /** Games / interactive lessons: optional external playable build (https only, buyers only). */
+  gameUrl?: string;
+  /** Optional public preview/demo URL (safe to show before purchase). */
+  demoUrl?: string;
+  /** Free-form badge, e.g. "Iqra Animation", "Short English", "Arcade Game". */
+  genre?: string;
+  /** True when the product has an embedded interactive HTML5 experience. */
+  hasInteractive?: boolean;
+  /** Up to 4 preview screenshots shown to both locked and unlocked viewers. */
+  galleryImages?: string[];
+  [key: string]: unknown;
+}
+
 export type PostTone = 'Professional' | 'Casual' | 'Academic' | 'Summary';
 
 export type ReadingTheme = 'paper' | 'warm' | 'night';
@@ -41,6 +120,17 @@ export interface Post {
   price: number;
   hasPurchased?: boolean;
   isLiked?: boolean;
+  /** Catalogue product kind (defaults to `article` for legacy rows). */
+  productType: ProductType;
+  /** Author-written teaser shown to readers who have not unlocked the product. */
+  preview?: string;
+  /** Type-specific configuration (lesson id, game build, genre, ...). */
+  metadata?: ProductMetadata;
+  /**
+   * True when the server withheld the full body because the viewer has not
+   * purchased this paid product. The client must not treat `content` as full.
+   */
+  isPreview?: boolean;
 }
 
 export interface PostInput {
@@ -55,6 +145,9 @@ export interface PostInput {
   status?: PostStatus;
   price?: number;
   isFeatured?: boolean;
+  productType?: ProductType;
+  preview?: string;
+  metadata?: ProductMetadata;
 }
 
 export interface ManagedUser {
@@ -136,4 +229,8 @@ export interface SystemStatus {
   paypalMeHandle: string;
   aiConfigured: boolean;
   aiProvider: string;
+  /** False until the product-model SQL migration is applied. */
+  productModelReady: boolean;
+  /** False until the product_assets SQL migration is applied. */
+  assetsModelReady?: boolean;
 }

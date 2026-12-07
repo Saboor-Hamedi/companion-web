@@ -1,9 +1,30 @@
 import { Router } from 'express';
 import { repository } from '../db/repository.ts';
 import { hasPermission, requirePermission } from '../services/rbac.ts';
+import { isProductType } from '../services/entitlements.ts';
 import { optionalAuth, requireAuth } from '../services/session.ts';
 
 export const postsRouter = Router();
+
+postsRouter.get('/me/library', requireAuth, async (req, res) => {
+  try {
+    const library = await repository.getUserLibrary(req.authUser!.id, req.authUser!.role);
+    res.json(library);
+  } catch (err) {
+    console.error('GET /api/me/library error:', err);
+    res.status(500).json({ error: 'Failed to load library.' });
+  }
+});
+
+postsRouter.post('/post/:id/bookmark', requireAuth, async (req, res) => {
+  try {
+    const result = await repository.toggleBookmark(req.authUser!.id, req.params.id);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('POST /api/post/:id/bookmark error:', err);
+    res.status(500).json({ error: 'Failed to update bookmark.' });
+  }
+});
 
 postsRouter.get('/posts', optionalAuth, async (req, res) => {
   try {
@@ -14,6 +35,14 @@ postsRouter.get('/posts', optionalAuth, async (req, res) => {
     const includePrivate =
       req.query.includePrivate === 'true' &&
       hasPermission(req.authUser?.role, 'posts:view_private');
+    const productTypeRaw = typeof req.query.type === 'string' ? req.query.type : undefined;
+    const productType =
+      productTypeRaw && isProductType(productTypeRaw) ? productTypeRaw : 'all';
+    const sortRaw = typeof req.query.sort === 'string' ? req.query.sort : undefined;
+    const sort =
+      sortRaw === 'price-low' || sortRaw === 'price-high' || sortRaw === 'newest'
+        ? sortRaw
+        : 'newest';
 
     const result = await repository.listPosts({
       userId: req.authUser?.id,
@@ -23,6 +52,8 @@ postsRouter.get('/posts', optionalAuth, async (req, res) => {
       cursor,
       limit: Number.isFinite(limit) ? limit : 15,
       includePrivate,
+      productType,
+      sort,
     });
 
     res.json(result);
@@ -53,6 +84,12 @@ postsRouter.post('/posts', requireAuth, requirePermission('posts:create'), async
       status: req.body?.status === 'private' ? 'private' : 'public',
       price: Number(req.body?.price || 0),
       isFeatured: Boolean(req.body?.isFeatured),
+      productType: isProductType(req.body?.productType) ? req.body.productType : undefined,
+      preview: req.body?.preview !== undefined ? String(req.body.preview) : undefined,
+      metadata:
+        req.body?.metadata && typeof req.body.metadata === 'object'
+          ? req.body.metadata
+          : undefined,
     });
 
     res.status(201).json({ success: true, post: created });
@@ -64,7 +101,11 @@ postsRouter.post('/posts', requireAuth, requirePermission('posts:create'), async
 
 postsRouter.get('/post/:id', optionalAuth, async (req, res) => {
   try {
-    const post = await repository.getPostById(req.params.id, req.authUser?.id);
+    const post = await repository.getPostById(
+      req.params.id,
+      req.authUser?.id,
+      req.authUser?.role
+    );
     if (!post) {
       res.status(404).json({ error: 'Post not found.' });
       return;
@@ -109,6 +150,12 @@ postsRouter.put('/post/:id', requireAuth, requirePermission('posts:update'), asy
       price: req.body?.price !== undefined ? Number(req.body.price) : undefined,
       isFeatured:
         req.body?.isFeatured !== undefined ? Boolean(req.body.isFeatured) : undefined,
+      productType: isProductType(req.body?.productType) ? req.body.productType : undefined,
+      preview: req.body?.preview !== undefined ? String(req.body.preview) : undefined,
+      metadata:
+        req.body?.metadata !== undefined && typeof req.body.metadata === 'object'
+          ? req.body.metadata
+          : undefined,
     });
 
     res.json({ success: true, post: updated });

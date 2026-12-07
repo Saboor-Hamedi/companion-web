@@ -1,0 +1,248 @@
+/* ============================================================
+   Companion mobile dock — sleek minimal floating pill (phones)
+   - Compact fit-content capsule (42px tall), icon-only circular
+     targets (34px) for a clean, modern iOS/Arc-style feel.
+   - Token-driven across Paper, Warm, and Night themes.
+   - Safe-area aware, reduced-motion and forced-colors safe.
+   ============================================================ */
+
+.dock-root {
+  position: fixed;
+  left: 50%;
+  bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  z-index: 40;
+  width: fit-content;
+  max-width: calc(100vw - 24px);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.dock-island {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 42px;
+  padding: 4px 5px;
+  border: 1px solid color-mix(in srgb, var(--text-primary) 12%, var(--border-hairline));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 18%, transparent),
+    0 2px 6px color-mix(in srgb, #000000 8%, transparent),
+    0 12px 28px -12px color-mix(in srgb, #000000 45%, transparent);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  animation: dock-enter 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dock-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.dock-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.dock-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    transform 120ms ease;
+}
+
+@media (hover: hover) {
+  .dock-item:hover {
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    color: var(--text-primary);
+  }
+}
+
+.dock-item:active {
+  transform: scale(0.92);
+}
+
+.dock-item:focus-visible {
+  outline: 2px solid var(--accent-brand);
+  outline-offset: 1px;
+}
+
+.dock-item svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+/* Active destination: soft bento pastel pill with compact inline label. */
+.dock-item[data-active='true'] {
+  background: var(--tint-accent-bg);
+  color: var(--accent-brand);
+  padding: 0 11px;
+}
+
+.dock-item[data-active='true'] svg {
+  color: var(--accent-brand);
+}
+
+/* Show label only for the active item so the dock stays ultra-clean and slim. */
+.dock-label {
+  display: none;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.dock-item[data-active='true'] .dock-label {
+  display: inline;
+  color: var(--text-primary);
+}
+
+.dock-divider {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: var(--border-hairline);
+}
+
+/* Primary action: sleek circular accent button. */
+.dock-primary {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent-brand);
+  color: #ffffff;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--accent-brand) 75%, transparent);
+  transition:
+    background-color 150ms ease,
+    transform 120ms ease;
+}
+
+@media (hover: hover) {
+  .dock-primary:hover {
+    background: var(--accent-brand-hover);
+  }
+}
+
+.dock-primary:active {
+  transform: scale(0.92);
+}
+
+.dock-primary:focus-visible {
+  outline: 2px solid var(--accent-brand);
+  outline-offset: 2px;
+}
+
+.dock-primary svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+}
+
+.dock-primary-label {
+  display: none;
+}
+
+.dock-primary[data-active='true'] {
+  box-shadow:
+    inset 0 0 0 2px color-mix(in srgb, #ffffff 55%, transparent),
+    0 4px 12px -4px color-mix(in srgb, var(--accent-brand) 75%, transparent);
+}
+
+@media (min-width: 768px) {
+  .dock-root {
+    display: none;
+  }
+}
+
+@media (max-width: 360px) {
+  .dock-item[data-active='true'] .dock-label {
+    display: none;
+  }
+
+  .dock-item[data-active='true'] {
+    padding: 0 9px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock-island {
+    animation: none;
+  }
+
+  .dock-item,
+  .dock-primary {
+    transition: none;
+  }
+
+  .dock-item:active,
+  .dock-primary:active {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .dock-island {
+    border: 1px solid CanvasText;
+    background: Canvas;
+    forced-color-adjust: none;
+  }
+
+  .dock-item[data-active='true'] {
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  .dock-item[data-active='true'] svg,
+  .dock-item[data-active='true'] .dock-label {
+    color: HighlightText;
+  }
+
+  .dock-primary {
+    border: 1px solid ButtonText;
+    background: ButtonFace;
+    color: ButtonText;
+    forced-color-adjust: none;
+  }
+
+  .dock-divider {
+    background: CanvasText;
+  }
+}

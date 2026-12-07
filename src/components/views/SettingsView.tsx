@@ -2,13 +2,12 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   Check,
-  Database,
-  Eye,
-  EyeOff,
   FileText,
+  Keyboard,
   Lock,
   Palette,
   Search,
+  Tag,
   Trash2,
   Upload,
   User,
@@ -19,26 +18,41 @@ import { useNotifications } from '../../context/NotificationContext.tsx';
 import { FONT_SCALE_META, THEME_OPTIONS, useTheme } from '../../context/ThemeContext.tsx';
 import { api } from '../../services/api.ts';
 import type {
+  DesktopEnvironmentInfo,
+  PendingDesktopUpdate,
+} from '../../services/desktop.ts';
+import type {
   AdminAnalytics,
   ManagedUser,
   ReadingFontSize,
   UserRole,
 } from '../../types/index.ts';
 import { formatCount, formatPrice, timeAgo } from '../../utils/format.ts';
-import { isAdmin, ROLE_META } from '../../utils/roles.ts';
+import { canManagePosts, isAdmin, ROLE_META } from '../../utils/roles.ts';
 import { ConfirmModal } from '../ui/ConfirmModal.tsx';
+import { BentoSelect } from '../ui/BentoSelect.tsx';
+import { PasswordInput } from '../ui/PasswordInput.tsx';
+import { AdminCouponsPanel } from '../settings/AdminCouponsPanel.tsx';
 
 export type SettingsTab =
   | 'appearance'
+  | 'desktop'
   | 'personal'
   | 'security'
   | 'users'
+  | 'promos'
   | 'analytics'
   | 'legal';
 
 interface SettingsViewProps {
   onNavigateAuth: () => void;
   onOpenPostById: (postId: string) => void;
+  desktopEnv?: DesktopEnvironmentInfo;
+  pendingUpdate?: PendingDesktopUpdate | null;
+  checkingUpdates?: boolean;
+  onCheckForUpdates?: () => void;
+  onOpenUpdatePrompt?: () => void;
+  onOpenCommandPalette?: () => void;
 }
 
 function ToggleRow({
@@ -85,24 +99,34 @@ function ToggleRow({
   );
 }
 
-export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewProps) {
-  const { user, systemStatus, updateUser, updateSessionToken, logout } = useAuth();
+export function SettingsView({
+  onNavigateAuth,
+  onOpenPostById,
+  desktopEnv,
+  pendingUpdate,
+  checkingUpdates,
+  onCheckForUpdates,
+  onOpenUpdatePrompt,
+  onOpenCommandPalette,
+}: SettingsViewProps) {
+  const { user, updateUser, updateSessionToken, logout } = useAuth();
   const { mode, preferences, setThemeMode, updatePreferences } = useTheme();
   const { notify } = useNotifications();
 
   const userIsAdmin = isAdmin(user);
+  const userCanWrite = canManagePosts(user);
   const [activeTab, setActiveTab] = useState<SettingsTab>('appearance');
 
   // Personal info state
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [avatarUrl, setAvatarUrl] = useState(user?.avatarUrl || '');
+  const [showAvatarUrlInput, setShowAvatarUrlInput] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
 
   // Password state
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [showPasswords, setShowPasswords] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
@@ -241,8 +265,8 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
     try {
       await api.deleteAccount();
       setDeleteModalOpen(false);
+      // Silent logout — no notification on the logout flow.
       logout();
-      notify('Account deleted', 'Your profile and personal data were removed.', 'info', true);
     } catch (err) {
       notify(
         'Could not delete account',
@@ -291,28 +315,38 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
     adminOnly?: boolean;
   }> = [
     { id: 'appearance', label: 'Appearance & Reading', icon: Palette },
+    { id: 'desktop', label: 'Shortcuts & Updates', icon: Keyboard },
     { id: 'personal', label: 'Personal Information', icon: User },
     { id: 'security', label: 'Security & Account', icon: Lock },
     { id: 'users', label: 'Manage Users', icon: Users, adminOnly: true },
+    { id: 'promos', label: 'Promo Codes', icon: Tag, adminOnly: true },
     { id: 'analytics', label: 'Analytics Dashboard', icon: BarChart3, adminOnly: true },
-    { id: 'legal', label: 'Connections & Legal', icon: FileText },
+    { id: 'legal', label: 'About & Legal', icon: FileText },
   ];
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8 lg:py-10">
-      <header className="border-b pb-6" style={{ borderColor: 'var(--border-hairline)' }}>
-        <h1 className="font-serif text-3xl font-semibold tracking-tight sm:text-4xl" style={{ color: 'var(--text-primary)' }}>
-          Settings &amp; Administration
-        </h1>
-        <p className="mt-2 text-sm" style={{ color: 'var(--text-secondary)' }}>
-          Customize your reading atmosphere, manage account credentials, and oversee platform permissions.
-        </p>
+    <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 lg:py-8">
+      <header className="bento-tile flex flex-col justify-between gap-2 px-5 py-4 sm:flex-row sm:items-center sm:px-6">
+        <div>
+          <h1 className="font-serif text-xl font-bold tracking-tight sm:text-2xl" style={{ color: 'var(--text-primary)' }}>
+            Settings
+          </h1>
+          <p className="mt-0.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
+            Theme, profile, security, and store controls.
+          </p>
+        </div>
+        <span
+          className="bento-pill self-start sm:self-auto"
+          style={{ backgroundColor: 'var(--tint-article-bg)', color: 'var(--tint-article-fg)' }}
+        >
+          Companion Atelier
+        </span>
       </header>
 
-      <div className="mt-8 grid grid-cols-1 gap-8 lg:grid-cols-12">
-        {/* Left Navigation Rail */}
-        <aside className="lg:col-span-3">
-          <nav aria-label="Settings sections" className="space-y-1">
+      <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+        {/* Left Navigation Rail — tightly paired & pinned while right-side panels scroll */}
+        <aside className="lg:sticky lg:top-4 lg:col-span-3 lg:self-start">
+          <nav aria-label="Settings sections" className="bento-tile space-y-0.5 p-1.5">
             {navItems
               .filter((item) => !item.adminOnly || userIsAdmin)
               .map((item) => {
@@ -323,13 +357,10 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
                     key={item.id}
                     type="button"
                     onClick={() => setActiveTab(item.id)}
-                    className="flex w-full cursor-pointer items-center gap-3 rounded-lg px-3.5 py-2.5 text-left text-sm font-medium transition-colors"
+                    className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-semibold transition-all"
                     style={{
-                      backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
-                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      border: active
-                        ? '1px solid var(--border-hairline)'
-                        : '1px solid transparent',
+                      backgroundColor: active ? 'var(--tint-accent-bg)' : 'transparent',
+                      color: active ? 'var(--accent-brand)' : 'var(--text-secondary)',
                     }}
                   >
                     <Icon className="h-4 w-4 shrink-0" />
@@ -345,13 +376,7 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
           {/* 1. APPEARANCE & READING */}
           {activeTab === 'appearance' && (
             <div className="space-y-6">
-              <section
-                className="rounded-xl border p-6"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-hairline)',
-                }}
-              >
+              <section className="bento-tile p-6">
                 <h2 className="font-serif text-xl font-semibold" style={{ color: 'var(--text-primary)' }}>
                   Reading Theme
                 </h2>
@@ -463,7 +488,7 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
               </section>
 
               <section
-                className="divide-y rounded-xl border px-6 py-2"
+                className="bento-tile divide-y px-6 py-2"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-hairline)',
@@ -500,7 +525,7 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
           {/* 2. PERSONAL INFORMATION */}
           {activeTab === 'personal' && (
             <section
-              className="rounded-xl border p-6"
+              className="bento-tile p-6"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-hairline)',
@@ -599,21 +624,23 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
-                      Avatar Image URL (optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={avatarUrl}
-                      onChange={(e) => setAvatarUrl(e.target.value)}
-                      placeholder="https://..."
-                      className="mt-1.5 w-full max-w-md rounded-md border px-3.5 py-2.5 text-sm outline-none"
-                      style={{
-                        backgroundColor: 'var(--bg-canvas)',
-                        borderColor: 'var(--border-hairline)',
-                        color: 'var(--text-primary)',
-                      }}
-                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAvatarUrlInput((v) => !v)}
+                      className="cursor-pointer text-xs font-semibold hover:underline"
+                      style={{ color: 'var(--accent-brand)' }}
+                    >
+                      {showAvatarUrlInput ? 'Hide avatar URL field' : 'Or paste an image URL'}
+                    </button>
+                    {showAvatarUrlInput && (
+                      <input
+                        type="url"
+                        value={avatarUrl.startsWith('data:') ? '' : avatarUrl}
+                        onChange={(e) => setAvatarUrl(e.target.value)}
+                        placeholder="https://example.com/avatar.jpg"
+                        className="bento-input mt-2 block w-full max-w-md px-3.5 py-2 text-xs"
+                      />
+                    )}
                   </div>
 
                   <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -640,26 +667,15 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
           {activeTab === 'security' && (
             <div className="space-y-6">
               <section
-                className="rounded-xl border p-6"
+                className="bento-tile p-6"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-hairline)',
                 }}
               >
-                <div className="flex items-center justify-between">
-                  <h2 className="font-serif text-xl font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    Change Password
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setShowPasswords((v) => !v)}
-                    className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    {showPasswords ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    <span>{showPasswords ? 'Hide' : 'Show'}</span>
-                  </button>
-                </div>
+                <h2 className="font-serif text-xl font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  Change Password
+                </h2>
 
                 {!user ? (
                   <div className="mt-4">
@@ -678,40 +694,46 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
                 ) : (
                   <form onSubmit={handleChangePassword} className="mt-5 max-w-md space-y-4">
                     <div>
-                      <label className="block text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      <label
+                        htmlFor="settings-current-password"
+                        className="block text-xs font-semibold"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
                         Current Password
                       </label>
-                      <input
-                        type={showPasswords ? 'text' : 'password'}
-                        required
-                        value={currentPassword}
-                        onChange={(e) => setCurrentPassword(e.target.value)}
-                        className="mt-1.5 w-full rounded-md border px-3.5 py-2.5 text-sm outline-none"
-                        style={{
-                          backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--border-hairline)',
-                          color: 'var(--text-primary)',
-                        }}
-                      />
+                      <div className="mt-1.5">
+                        <PasswordInput
+                          id="settings-current-password"
+                          label="Current password"
+                          required
+                          autoComplete="current-password"
+                          value={currentPassword}
+                          onChange={setCurrentPassword}
+                          disabled={savingPassword}
+                        />
+                      </div>
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      <label
+                        htmlFor="settings-new-password"
+                        className="block text-xs font-semibold"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
                         New Password
                       </label>
-                      <input
-                        type={showPasswords ? 'text' : 'password'}
-                        required
-                        minLength={8}
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        className="mt-1.5 w-full rounded-md border px-3.5 py-2.5 text-sm outline-none"
-                        style={{
-                          backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--border-hairline)',
-                          color: 'var(--text-primary)',
-                        }}
-                      />
+                      <div className="mt-1.5">
+                        <PasswordInput
+                          id="settings-new-password"
+                          label="New password"
+                          required
+                          minLength={8}
+                          autoComplete="new-password"
+                          value={newPassword}
+                          onChange={setNewPassword}
+                          disabled={savingPassword}
+                        />
+                      </div>
                       {newPassword.length > 0 && (
                         <div className="mt-2 flex items-center gap-2 text-xs">
                           <div className="flex flex-1 gap-1">
@@ -744,21 +766,24 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      <label
+                        htmlFor="settings-confirm-password"
+                        className="block text-xs font-semibold"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
                         Confirm New Password
                       </label>
-                      <input
-                        type={showPasswords ? 'text' : 'password'}
-                        required
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        className="mt-1.5 w-full rounded-md border px-3.5 py-2.5 text-sm outline-none"
-                        style={{
-                          backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--border-hairline)',
-                          color: 'var(--text-primary)',
-                        }}
-                      />
+                      <div className="mt-1.5">
+                        <PasswordInput
+                          id="settings-confirm-password"
+                          label="Confirm new password"
+                          required
+                          autoComplete="new-password"
+                          value={confirmPassword}
+                          onChange={setConfirmPassword}
+                          disabled={savingPassword}
+                        />
+                      </div>
                     </div>
 
                     <button
@@ -775,7 +800,7 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
 
               {user && (
                 <section
-                  className="rounded-xl border p-6"
+                  className="bento-tile p-6"
                   style={{
                     backgroundColor: 'var(--bg-surface)',
                     borderColor: 'var(--border-hairline)',
@@ -807,7 +832,7 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
           {/* 4. ADMIN MANAGE USERS */}
           {activeTab === 'users' && userIsAdmin && (
             <section
-              className="rounded-xl border p-6"
+              className="bento-tile p-6"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-hairline)',
@@ -894,24 +919,20 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
                               {timeAgo(member.createdAt)}
                             </td>
                             <td className="py-3 text-right">
-                              <select
-                                aria-label={`Role for ${member.fullName}`}
+                              <BentoSelect
+                                ariaLabel={`Role for ${member.fullName}`}
+                                size="sm"
+                                align="right"
                                 value={member.role}
                                 disabled={isSelf || updatingUserId === member.id}
-                                onChange={(e) =>
-                                  handleRoleChange(member, e.target.value as UserRole)
-                                }
-                                className="rounded-md border px-2.5 py-1.5 text-xs font-semibold outline-none disabled:opacity-50"
-                                style={{
-                                  backgroundColor: 'var(--bg-canvas)',
-                                  borderColor: 'var(--border-hairline)',
-                                  color: 'var(--text-primary)',
-                                }}
-                              >
-                                <option value="reader">Reader</option>
-                                <option value="manager">Manager</option>
-                                <option value="admin">Admin</option>
-                              </select>
+                                onChange={(next) => handleRoleChange(member, next as UserRole)}
+                                options={[
+                                  { value: 'reader', label: 'Reader' },
+                                  { value: 'manager', label: 'Manager' },
+                                  { value: 'admin', label: 'Admin' },
+                                ]}
+                                className="min-w-[116px]"
+                              />
                             </td>
                           </tr>
                         );
@@ -923,12 +944,16 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
             </section>
           )}
 
+          {/* 4b. ADMIN-ONLY PROMO CODES */}
+          {activeTab === 'promos' && userIsAdmin && <AdminCouponsPanel />}
+
           {/* 5. ADMIN ANALYTICS */}
           {activeTab === 'analytics' && userIsAdmin && (
             <div className="space-y-6">
+              <AdminCouponsPanel />
               {analyticsLoading ? (
                 <div
-                  className="rounded-xl border p-8 text-sm"
+                  className="bento-tile p-8 text-sm"
                   style={{
                     backgroundColor: 'var(--bg-surface)',
                     borderColor: 'var(--border-hairline)',
@@ -964,7 +989,7 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
                     ].map((kpi) => (
                       <div
                         key={kpi.label}
-                        className="rounded-xl border p-5"
+                        className="bento-tile p-5"
                         style={{
                           backgroundColor: 'var(--bg-surface)',
                           borderColor: 'var(--border-hairline)',
@@ -985,7 +1010,7 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
 
                   <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
                     <section
-                      className="rounded-xl border p-6"
+                      className="bento-tile p-6"
                       style={{
                         backgroundColor: 'var(--bg-surface)',
                         borderColor: 'var(--border-hairline)',
@@ -1025,7 +1050,7 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
                     </section>
 
                     <section
-                      className="rounded-xl border p-6"
+                      className="bento-tile p-6"
                       style={{
                         backgroundColor: 'var(--bg-surface)',
                         borderColor: 'var(--border-hairline)',
@@ -1063,74 +1088,171 @@ export function SettingsView({ onNavigateAuth, onOpenPostById }: SettingsViewPro
             </div>
           )}
 
-          {/* 6. CONNECTIONS & LEGAL */}
-          {activeTab === 'legal' && (
+          {/* 1b. DESKTOP & SHORTCUTS */}
+          {activeTab === 'desktop' && (
             <div className="space-y-6">
               <section
-                className="rounded-xl border p-6"
+                className="bento-tile p-6"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-hairline)',
                 }}
               >
-                <div className="flex items-center gap-2">
-                  <Database className="h-4 w-4" style={{ color: 'var(--accent-brand)' }} />
-                  <h2 className="font-serif text-xl font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    Backend Integrations
-                  </h2>
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h2
+                      className="font-serif text-xl font-semibold"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      Keyboard Shortcuts
+                    </h2>
+                    <p className="mt-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                      Quick navigation shortcuts for your keyboard.
+                    </p>
+                  </div>
+                  {onOpenCommandPalette && (
+                    <button
+                      type="button"
+                      onClick={onOpenCommandPalette}
+                      className="cursor-pointer rounded-[5px] px-3.5 py-2 text-xs font-semibold whitespace-nowrap transition-opacity hover:opacity-90"
+                      style={{
+                        backgroundColor: 'var(--accent-ink)',
+                        color: 'var(--text-inverse)',
+                      }}
+                    >
+                      Open Command Palette
+                    </button>
+                  )}
                 </div>
-                <p className="mt-1 text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                  All database, PayPal, and AI credentials are read exclusively on the Express server from environment secrets.
-                </p>
 
-                <dl className="mt-5 divide-y text-sm" style={{ borderColor: 'var(--border-hairline)' }}>
-                  <div className="flex items-center justify-between py-3">
-                    <dt style={{ color: 'var(--text-secondary)' }}>PostgreSQL / Supabase</dt>
-                    <dd className="font-mono text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      {systemStatus?.databaseMode === 'supabase'
-                        ? 'Connected (Supabase Service Role)'
-                        : 'Local Preview Store (Configure SUPABASE_URL)'}
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between py-3">
-                    <dt style={{ color: 'var(--text-secondary)' }}>PayPal REST API v2</dt>
-                    <dd className="font-mono text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      {systemStatus?.paypalMode === 'live'
-                        ? 'Live Production'
-                        : systemStatus?.paypalMode === 'sandbox'
-                        ? 'PayPal Sandbox'
-                        : 'Preview Sandbox Checkout'}
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between py-3">
-                    <dt style={{ color: 'var(--text-secondary)' }}>AI Tutor &amp; Post Writer</dt>
-                    <dd className="font-mono text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      {systemStatus?.aiProvider?.startsWith('supabase-edge:')
-                        ? `Supabase Edge (${systemStatus.aiProvider.replace('supabase-edge:', '')})`
-                        : systemStatus?.aiConfigured
-                        ? 'Connected (Server-side)'
-                        : 'Awaiting configuration'}
-                    </dd>
-                  </div>
+                <dl
+                  className="mt-5 divide-y text-sm"
+                  style={{ borderColor: 'var(--border-hairline)' }}
+                >
+                  {[
+                    ['Open Command Palette', `${desktopEnv?.modifierKey || 'Ctrl'} + K`],
+                    ['Feed', `${desktopEnv?.modifierKey || 'Ctrl'} + 1`],
+                    ['Store', `${desktopEnv?.modifierKey || 'Ctrl'} + 2`],
+                    ...(userIsAdmin
+                      ? [['AI Reading Tutor', `${desktopEnv?.modifierKey || 'Ctrl'} + 3`]]
+                      : []),
+                    ['Profile & Library', `${desktopEnv?.modifierKey || 'Ctrl'} + 4`],
+                    ['Settings', `${desktopEnv?.modifierKey || 'Ctrl'} + ,`],
+                    ['Cycle Reading Theme', `${desktopEnv?.modifierKey || 'Ctrl'} + Shift + L`],
+                    ...(userCanWrite
+                      ? [['New Post', `${desktopEnv?.modifierKey || 'Ctrl'} + N`]]
+                      : []),
+                  ].map(([label, keys]) => (
+                    <div key={label} className="flex items-center justify-between py-3">
+                      <dt style={{ color: 'var(--text-primary)' }}>{label}</dt>
+                      <dd>
+                        <kbd
+                          className="rounded-[5px] border px-2 py-1 font-mono text-xs font-medium"
+                          style={{
+                            borderColor: 'var(--border-hairline)',
+                            backgroundColor: 'var(--bg-canvas)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {keys}
+                        </kbd>
+                      </dd>
+                    </div>
+                  ))}
                 </dl>
               </section>
 
               <section
-                className="rounded-xl border p-6"
+                className="bento-tile p-6"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-hairline)',
                 }}
               >
-                <h3 className="font-serif text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <h3
+                      className="font-serif text-lg font-semibold"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      App Updates
+                    </h3>
+                    <p
+                      className="mt-1 text-xs leading-relaxed"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Updates download automatically in the background and prompt you when ready to install.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {pendingUpdate && onOpenUpdatePrompt ? (
+                      <button
+                        type="button"
+                        onClick={onOpenUpdatePrompt}
+                        className="cursor-pointer rounded-[5px] px-4 py-2 text-xs font-semibold whitespace-nowrap transition-opacity hover:opacity-90"
+                        style={{
+                          backgroundColor: 'var(--accent-brand)',
+                          color: '#FFFFFF',
+                        }}
+                      >
+                        Install v{pendingUpdate.version}
+                      </button>
+                    ) : (
+                      onCheckForUpdates && (
+                        <button
+                          type="button"
+                          onClick={onCheckForUpdates}
+                          disabled={checkingUpdates}
+                          className="cursor-pointer rounded-[5px] border px-4 py-2 text-xs font-semibold whitespace-nowrap transition-opacity hover:opacity-80 disabled:opacity-60"
+                          style={{
+                            borderColor: 'var(--border-hairline)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          {checkingUpdates ? 'Checking…' : 'Check for Updates'}
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                <dl
+                  className="mt-4 divide-y text-sm"
+                  style={{ borderColor: 'var(--border-hairline)' }}
+                >
+                  <div className="flex items-center justify-between py-3">
+                    <dt style={{ color: 'var(--text-secondary)' }}>Version</dt>
+                    <dd className="font-mono text-xs font-semibold tabular-nums" style={{ color: 'var(--text-primary)' }}>
+                      v{desktopEnv?.appVersion || '1.1.1'}
+                    </dd>
+                  </div>
+                </dl>
+              </section>
+            </div>
+          )}
+
+          {/* 6. ABOUT & LEGAL */}
+          {activeTab === 'legal' && (
+            <div className="space-y-6">
+              <section
+                className="bento-tile p-6"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  borderColor: 'var(--border-hairline)',
+                }}
+              >
+                <h2 className="font-serif text-xl font-semibold" style={{ color: 'var(--text-primary)' }}>
                   Privacy Policy &amp; Terms of Service
-                </h3>
-                <div className="mt-3 space-y-3 text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                </h2>
+                <div className="mt-4 space-y-3 text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                   <p>
-                    <strong style={{ color: 'var(--text-primary)' }}>Privacy:</strong> Companion stores only your account profile, authored posts, likes, search queries, and verified PayPal transaction receipts in PostgreSQL with Row-Level Security enabled. Passwords are salted and hashed via bcrypt on the server.
+                    <strong style={{ color: 'var(--text-primary)' }}>Privacy:</strong> Companion stores only the information needed to provide your account — your profile, saved posts, likes, and purchase history. We never sell your personal data to third parties.
                   </p>
                   <p>
-                    <strong style={{ color: 'var(--text-primary)' }}>Terms:</strong> Premium monographs purchased through PayPal grant non-transferable personal reading and audio-listening rights within your account. Administrators and Managers are responsible for ensuring published content and embedded media respect copyright.
+                    <strong style={{ color: 'var(--text-primary)' }}>Purchases &amp; Access:</strong> Editions, lessons, and games unlocked through your account grant personal, non-transferable access across your devices.
+                  </p>
+                  <p>
+                    <strong style={{ color: 'var(--text-primary)' }}>Content:</strong> Creators are responsible for ensuring published content and attached media respect applicable copyright and community standards.
                   </p>
                 </div>
               </section>
